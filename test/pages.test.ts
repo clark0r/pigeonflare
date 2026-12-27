@@ -1,0 +1,155 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { captureEmail, captureQueue, fetchWorker, seedActive, setupPublication } from "./helpers";
+import { createCampaign, scheduleCampaign } from "../src/core/campaigns";
+import { handleQueueMessage } from "../src/core/sending";
+import { htmlToText, markdownToHtml } from "../src/core/render";
+
+afterEach(() => vi.restoreAllMocks());
+
+describe("rendering", () => {
+  it("renders Markdown with inline styles and escapes nothing it shouldn't", () => {
+    const html = markdownToHtml("## Tools\n\n![Cover](https://x.test/a.png)\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n> tip");
+    expect(html).toMatch(/<h2 style="[^"]+">Tools<\/h2>/);
+    expect(html).toMatch(/<img src="https:\/\/x.test\/a.png" alt="Cover" width="560" style=/);
+    expect(html).not.toMatch(/<p[^>]*><img/);
+    expect(html).toContain("<table");
+    expect(htmlToText(html)).toContain("[Cover]");
+  });
+});
+
+describe("uispace theme", () => {
+  it("serves the flattened theme that every page links to, cached by hash", async () => {
+    const { UISPACE_CSS_PATH } = await import("../src/views/layout");
+    const page = await (await fetchWorker("/")).text();
+    expect(page).toContain(`<link rel="stylesheet" href="${UISPACE_CSS_PATH}">`);
+    const css = await fetchWorker(UISPACE_CSS_PATH);
+    expect(css.status).toBe(200);
+    expect(css.headers.get("content-type")).toContain("text/css");
+    expect(css.headers.get("cache-control")).toContain("immutable");
+    const text = await css.text();
+    expect(text).toContain('[data-slot="button"]');
+    expect(text).not.toContain("@import");
+    const old = await fetchWorker("/assets/ui.0000000000.css");
+    expect(old.status).toBe(200);
+    expect(old.headers.get("cache-control")).not.toContain("immutable");
+  });
+});
+
+describe("mascot", () => {
+  it("serves the mascot PNGs and favicon that pages link to", async () => {
+    const { mascotUrl } = await import("../src/views/layout");
+    const page = await (await fetchWorker("/")).text();
+    expect(page).toContain(`src="${mascotUrl(96)}"`);
+    const png = await fetchWorker(mascotUrl(96));
+    expect(png.status).toBe(200);
+    expect(png.headers.get("content-type")).toBe("image/png");
+    expect(png.headers.get("cache-control")).toContain("immutable");
+    expect([...new Uint8Array(await png.arrayBuffer()).slice(1, 4)]).toEqual([0x50, 0x4e, 0x47]);
+    expect((await fetchWorker("/favicon.ico")).headers.get("content-type")).toBe("image/x-icon");
+    expect((await fetchWorker(mascotUrl(96).replace("96", "77"))).status).toBe(404);
+  });
+});
+
+describe("public archive", () => {
+  it("lists sent issues, renders an issue with OG tags, and serves RSS + sitemap", async () => {
+    const { ctx, pub } = await setupPublication();
+    await seedActive(ctx, pub.id, 2);
+    const q = captureQueue();
+    captureEmail();
+    const c = await createCampaign(ctx, pub.id, { subject: "Issue <one>", preheader: "Five new tools", markdown: "![Hero](https://aigamevault.com/h.png)\n\nHello" });
+    const draft = await createCampaign(ctx, pub.id, { subject: "Secret draft", markdown: "shh" });
+    await scheduleCampaign(ctx, pub.id, c.id, { now: true });
+    while (q.length) await handleQueueMessage(ctx, q.shift()!, 1);
+
+    const list = await (await fetchWorker(`/p/${pub.slug}`)).text();
+    expect(list).toContain("Issue &lt;one&gt;");
+    expect(list).not.toContain("Secret draft");
+    expect(list).toContain(`action="https://pigeonflare.test/public/${pub.slug}/subscribe"`);
+
+    const issue = await fetchWorker(`/p/${pub.slug}/${c.slug}`);
+    expect(issue.status).toBe(200);
+    const page = await issue.text();
+    expect(page).toContain('property="og:image" content="https://aigamevault.com/h.png"');
+    expect(page).toContain('name="viewport"');
+    expect(page).not.toContain("{{unsubscribe_url}}");
+
+    expect((await fetchWorker(`/p/${pub.slug}/${draft.slug}`)).status).toBe(404);
+
+    const rss = await fetchWorker(`/p/${pub.slug}/rss.xml`);
+    expect(rss.headers.get("content-type")).toContain("rss+xml");
+    expect(await rss.text()).toContain(`<link>https://pigeonflare.test/p/${pub.slug}/${c.slug}</link>`);
+
+    const sitemap = await (await fetchWorker("/sitemap.xml")).text();
+    expect(sitemap).toContain(`/p/${pub.slug}/${c.slug}</loc>`);
+  });
+});
+
+describe("admin sign-in", () => {
+  it("emails a code only to admin addresses, then signs in with a cookie (JSON API)", async () => {
+    await setupPublication();
+    const mail = captureEmail();
+    const json = (data: unknown, headers: Record<string, string> = {}) => ({ method: "POST", body: JSON.stringify(data), headers: { "content-type": "application/json", ...headers } });
+
+    expect(await (await fetchWorker("/admin/api/session")).json()).toEqual({ signedIn: false });
+    expect((await fetchWorker("/admin/api/overview")).status).toBe(401);
+
+    await fetchWorker("/admin/api/login", json({ email: "stranger@example.com" }));
+    expect(mail.sent).toHaveLength(0);
+
+    await fetchWorker("/admin/api/login", json({ email: "Owner@Example.com" }));
+    expect(mail.sent).toHaveLength(1);
+    const code = mail.sent[0]!.subject.match(/(\d{6})/)![1]!;
+
+    const bad = await fetchWorker("/admin/api/login/verify", json({ email: "owner@example.com", code: code === "000000" ? "111111" : "000000" }));
+    expect(bad.status).toBe(400);
+    expect(bad.headers.get("set-cookie")).toBeNull();
+
+    const ok = await fetchWorker("/admin/api/login/verify", json({ email: "owner@example.com", code }));
+    const cookie = ok.headers.get("set-cookie")!.split(";")[0]!;
+    expect(cookie).toMatch(/^pf_session=/);
+
+    const session = (await (await fetchWorker("/admin/api/session", { headers: { cookie } })).json()) as { signedIn: boolean; email: string; publication: { slug: string } };
+    expect(session.signedIn).toBe(true);
+    expect(session.email).toBe("owner@example.com");
+
+    for (const path of ["/overview", "/subscribers", "/campaigns", "/keys", "/settings", "/cloudflare"]) {
+      expect((await fetchWorker(`/admin/api${path}`, { headers: { cookie } })).status, path).toBe(200);
+    }
+    const overview = (await (await fetchWorker("/admin/api/overview", { headers: { cookie } })).json()) as { stats: { growthByWeek: unknown[] } };
+    expect(overview.stats.growthByWeek).toHaveLength(12);
+
+    // CSRF: writes from another origin are refused.
+    const csrf = await fetchWorker("/admin/api/keys", json({ name: "x", scopes: ["read"] }, { cookie, origin: "https://evil.example" }));
+    expect(csrf.status).toBe(403);
+
+    // A key made in the dashboard is shown once, never listed with its hash.
+    const made = (await (await fetchWorker("/admin/api/keys", json({ name: "site", scopes: ["read"] }, { cookie }))).json()) as { key: string };
+    expect(made.key).toMatch(/^pf_/);
+    const keys = JSON.stringify(await (await fetchWorker("/admin/api/keys", { headers: { cookie } })).json());
+    expect(keys).not.toContain(made.key);
+    expect(keys).not.toContain('"hash"');
+
+    // A used code can't be reused, but sending it again from a signed-in browser is fine.
+    expect((await fetchWorker("/admin/api/login/verify", json({ email: "owner@example.com", code }))).status).toBe(400);
+    expect((await fetchWorker("/admin/api/login/verify", json({ email: "owner@example.com", code }, { cookie }))).status).toBe(200);
+  });
+});
+
+describe("dashboard SPA", () => {
+  it("serves index.html for app routes and hashed files from the build", async () => {
+    for (const path of ["/admin", "/admin/", "/admin/login", "/admin/campaigns/cmp_x"]) {
+      const res = await fetchWorker(path);
+      expect(res.status, path).toBe(200);
+      expect(res.headers.get("cache-control"), path).toBe("no-cache");
+      const html = await res.text();
+      expect(html, path).toContain('<div id="app"></div>');
+      expect(html).toMatch(/src="\/admin\/assets\/index-[\w-]+\.js"/);
+    }
+    const index = await (await fetchWorker("/admin")).text();
+    const js = index.match(/src="(\/admin\/assets\/index-[\w-]+\.js)"/)![1]!;
+    const asset = await fetchWorker(js);
+    expect(asset.status).toBe(200);
+    expect(asset.headers.get("cache-control")).toContain("immutable");
+    expect((await fetchWorker("/admin/api/nope", { headers: {} })).status).toBe(401);
+  });
+});
