@@ -21,7 +21,7 @@
   },
 
   "d1_databases": [
-    { "binding": "DB", "database_name": "pigeonflare", "migrations_dir": "migrations","database_id": "5a4bb105-27ef-4da5-be29-bc1efcf8b441" }
+    { "binding": "DB", "database_name": "pigeonflare", "migrations_dir": "migrations","database_id": "72f95867-8e09-4e07-967e-5be2807bc2a8" }
   ],
 
   "r2_buckets": [{ "binding": "IMAGES", "bucket_name": "pigeonflare-images","preview_bucket_name": "pigeonflare-images" }],
